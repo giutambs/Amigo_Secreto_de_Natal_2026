@@ -1,0 +1,100 @@
+rules_version = '2';
+
+// =====================================================================
+//  TROQUE AQUI: o e-mail Google da organizadora (só ele cria grupos).
+//  Pode pôr mais de um: ['voce@gmail.com', 'outra@gmail.com']
+// =====================================================================
+function organizerEmails() {
+  return ['SEU_EMAIL@gmail.com'];
+}
+
+// Padrão "link secreto": qualquer um pode LER um documento se souber o
+// endereço exato dele (get), mas ninguém pode LISTAR coleções (list),
+// exceto a dona do grupo. O código no link é a senha da pessoa.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    function isOrganizer() {
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in organizerEmails();
+    }
+
+    function groupPath(gid) { return /databases/$(database)/documents/groups/$(gid); }
+    function groupData(gid) { return get(groupPath(gid)).data; }
+    function isOwner(gid) {
+      return signedIn() && exists(groupPath(gid)) && groupData(gid).ownerUid == request.auth.uid;
+    }
+    // Verdadeiro quando o próprio grupo está sendo apagado no mesmo lote.
+    function groupBeingDeleted(gid) { return !existsAfter(groupPath(gid)); }
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    // Campo que só pode ser gravado uma vez, com a hora do servidor.
+    function setOnceNow(field) {
+      return !(field in request.resource.data.diff(resource.data).affectedKeys())
+        || (!(field in resource.data) && request.resource.data[field] == request.time);
+    }
+
+    match /groups/{gid} {
+      allow get: if true;
+      allow list: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isOrganizer()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 80;
+      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.status in ['open', 'drawn'];
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+
+      // Pessoas. O id do documento é o código secreto do link.
+      match /members/{token} {
+        allow get: if true;
+        allow list: if isOwner(gid);
+        // Só dá para adicionar/remover pessoas antes do sorteio
+        // (ou ao apagar o grupo inteiro).
+        allow create: if isOwner(gid) && groupData(gid).status == 'open'
+          && request.resource.data.name is string
+          && request.resource.data.name.size() <= 60;
+        allow delete: if isOwner(gid)
+          && (groupData(gid).status == 'open' || groupBeingDeleted(gid));
+        // A dona altera o que quiser (renomear, desfazer o sorteio).
+        // Quem tem o link só registra "abriu" e "descobriu", uma vez cada.
+        allow update: if isOwner(gid)
+          || (onlyChanges(['firstOpenedAt', 'revealedAt'])
+              && setOnceNow('firstOpenedAt')
+              && setOnceNow('revealedAt')
+              && (!('revealedAt' in request.resource.data) || groupData(gid).status == 'drawn'));
+      }
+
+      // Lista de desejos. Fica separada da pessoa e tem código próprio
+      // (wishId), para que quem tirou a pessoa veja a lista sem
+      // descobrir o código secreto dela (e, com ele, quem ela tirou).
+      match /wishlists/{wishId} {
+        allow get: if true;
+        allow list: if isOwner(gid);
+        allow create: if isOwner(gid);
+        allow delete: if isOwner(gid);
+        allow update: if isOwner(gid)
+          || (onlyChanges(['items', 'updatedAt'])
+              && request.resource.data.items is list
+              && request.resource.data.items.size() <= 30
+              && request.resource.data.updatedAt == request.time);
+      }
+
+      // Resultado do sorteio. O id é o código secreto de quem dá o presente.
+      match /draws/{token} {
+        allow get: if true;
+        allow list: if false;
+        allow create: if isOwner(gid);
+        allow delete: if isOwner(gid);
+        allow update: if false;
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+node_modules/
+test/screenshots/*.png
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
